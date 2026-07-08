@@ -1,5 +1,6 @@
 [Unit]
 Description=rTorrent SCGI proxy
+Documentation=man:rtorrent-scgi-proxy(1)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,21 +8,32 @@ Wants=network-online.target
 Type=simple
 User=rtproxy
 Group=rtproxy
-EnvironmentFile=/etc/rtorrent-scgi-proxy.env
-ExecStart=/usr/local/bin/rtorrent-scgi-proxy
+
+# Default mode: YAML config. For .env mode, override ExecStart/ExecStartPre
+# or use the optional example: /etc/rtorrent-scgi-proxy/rtorrent-scgi-proxy.env.example
+ExecStartPre=/usr/local/bin/rtorrent-scgi-proxy --check-config --config /etc/rtorrent-scgi-proxy/config.yaml
+ExecStart=/usr/local/bin/rtorrent-scgi-proxy --config /etc/rtorrent-scgi-proxy/config.yaml
+
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=30
+KillSignal=SIGTERM
+LogsDirectory=rtorrent-scgi-proxy
+ConfigurationDirectory=rtorrent-scgi-proxy
+ReadWritePaths=/var/log/rtorrent-scgi-proxy
 
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

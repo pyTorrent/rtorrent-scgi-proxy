@@ -1,0 +1,11 @@
+/var/log/rtorrent-scgi-proxy/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    create 0600 rtproxy rtproxy
+    su rtproxy rtproxy
+}

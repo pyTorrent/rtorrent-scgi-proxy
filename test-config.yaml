@@ -1,0 +1,54 @@
+listen_addr: "127.0.0.1:5050"
+control_listen_addr: "127.0.0.1:5051"
+
+token: "localproxy"
+target_uri: "/RPC2"
+
+allow_net:
+  - "127.0.0.1"
+
+read_timeout: "15s"
+write_timeout: "30s"
+dial_timeout: "5s"
+
+max_header_bytes: 65536
+max_content_bytes: 10485760
+
+max_concurrent_requests: 64
+max_concurrent_per_backend: 16
+
+backends:
+  rt1:
+    url: "tcp://127.0.0.1:5000"
+    read_only: false
+  rt2:
+    url: "tcp://127.0.0.1:5001"
+    read_only: false
+
+system_proxy:
+  enabled: true
+  disk_paths:
+    - "/"
+    - "/home"
+
+health:
+  enabled: true
+  token_required: false
+
+metrics:
+  enabled: true
+  token_required: false
+
+debug_rpc:
+  enabled: false
+  path: "/var/log/rtorrent-scgi-proxy/rpc.log"
+  include_params: false
+  redact_methods:
+    - "system.*"
+    - "execute.*"
+    - "load.*"
+    - "d.custom*"
+
+rpc_acl:
+  allow_methods: []
+  deny_methods: []
