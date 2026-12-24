@@ -61,6 +61,8 @@ TARGET_ADDRESS=/run/rtorrent/default.sock
 BACKENDS=rt1=unix:///run/rtorrent/rt1.sock,rt2=unix:///run/rtorrent/rt2.sock
 ```
 
+The systemd unit uses `PrivateTmp=yes`, so a socket under `/tmp` is not visible to the service.
+
 Optional backend URI:
 
 ```sh
@@ -108,16 +110,15 @@ system_proxy:
     - "/"
     - "/home"
 
-
-ACL note: empty `allow_methods` and empty `deny_methods` mean no RPC method filtering. This is the default.
-
 rpc_acl:
   allow_methods: []
   deny_methods:
     - "system.method.*"
-    - "execute.*"
+    - "execute*"
     - "load.*"
 ```
+
+Empty `allow_methods` and `deny_methods` mean no RPC method filtering. This is the default. An unknown option is ignored with a `config warning` in the log.
 
 Equivalent `.env`:
 
@@ -160,13 +161,42 @@ SCGI_WRITE_TIMEOUT=30s
 
 Old aliases still work: `DIAL_TIMEOUT`, `READ_TIMEOUT`, `WRITE_TIMEOUT`.
 
+`SCGI_READ_TIMEOUT` limits reading the request header and each pause in the request body. `SCGI_WRITE_TIMEOUT` limits sending the request to rTorrent and each pause while the response is copied. A response that is slow but still moving is not cut.
+
+### Slow or hung rTorrent
+
+| Option (YAML: lower case) | Default | Meaning |
+|---|---|---|
+| `RESPONSE_TIMEOUT` (`SCGI_RESPONSE_TIMEOUT`) | write timeout | Wait for the first byte of the answer. Raise it for long `execute.*` commands |
+| `REQUEST_TIMEOUT` | `5m` | Limit for one whole request, `0` turns it off |
+| `QUEUE_TIMEOUT` | `2s` | Wait for a free backend slot before `503`, `0` refuses at once |
+| `BACKEND_FAILURE_THRESHOLD` | `5` | Failures in a row that suspend the backend, `0` turns this off |
+| `BACKEND_FAILURE_COOLDOWN` | `5s` | How long a suspended backend gets no requests; then one trial request decides |
+| `CLIENT_ABORT_DETECTION` | `true` | Drop the rTorrent connection when the client disconnects. Set `false` only for clients that close their sending side and still wait for the answer |
+| `SHUTDOWN_TIMEOUT` | `20s` | Time for active requests to finish on stop. Keep it below systemd `TimeoutStopSec` |
+
+A hung rTorrent still accepts connections, because the kernel does it. Without suspension every retry would wait in its queue and run after it wakes up. A failure is a refused or reset connection, a timeout, an empty answer, or a client that left after waiting at least 3 seconds. Any answer resets the count. `proxy.system.*` methods work while the backend is down.
+
+### Errors
+
+Errors are returned as XML-RPC faults together with a matching `Status`, so clients show the reason:
+
+| Status | Fault code | Reason |
+|---|---|---|
+| 200 | -32601 | Method blocked by read-only mode or the ACL |
+| 400, 408, 413 | -32400, -32408, -32413 | Broken, stalled or too large request |
+| 403, 404 | -32403, -32404 | Wrong IP, token or route; unknown backend |
+| 502 | -32502 | rTorrent refused the connection, closed it or sent nothing |
+| 503 | -32503 | Proxy or backend busy, backend suspended, proxy stopping |
+| 504 | -32504 | rTorrent did not answer in time |
+
 ### Read-only backends
 
 ```sh
 READ_ONLY_BACKENDS=movies,series
 ```
 
-Read-only mode allows common read methods such as `d.*`, `t.*`, `f.*`, `p.*`, `download_list`, selected `system.*` read methods and `proxy.system.*`. It blocks known write/control methods such as `d.erase`, `d.start`, `d.stop`, `load.*`, `execute.*`, and `system.method.*`.
+Read-only mode allows getters from `d.*`, `t.*`, `f.*`, `p.*`, `throttle.*`, `network.*` and similar groups, `download_list`, selected `system.*` methods and `proxy.system.*`. Setters and actions are blocked.
 
 ### RPC allow/deny ACL
 
@@ -177,7 +207,9 @@ RPC_ALLOW_METHODS=d.*,t.*,f.*,p.*,download_list,system.listMethods,proxy.system.
 RPC_DENY_METHODS=
 ```
 
-Rules ending with `*` work as prefix matches. Deny rules are checked before allow rules.
+Rules ending with `*` work as prefix matches. Deny rules are checked before allow rules. `execute.*` does not match `execute` or `execute2`; use `execute*`.
+
+Read-only mode and ACL rules also apply to calls inside `system.multicall` and to commands passed to `d.multicall2`, `load.*` and similar methods. With an allow list, list those commands too (`d.name`, `d.hash`, ...). When a rule is active, a request the proxy cannot inspect, such as JSON-RPC or invalid XML, is refused.
 
 ## Local system proxy methods
 
@@ -199,7 +231,7 @@ Methods:
 | `proxy.system.disk` | Disk usage for allowed absolute path |
 | `proxy.system.uptime` | `/proc/uptime` |
 
-`proxy.system.disk` accepts an optional string parameter with the path. The path must be inside `SYSTEM_PROXY_DISK_PATHS`.
+`proxy.system.disk` accepts an optional string parameter with the path. The path must be one of `SYSTEM_PROXY_DISK_PATHS` or a directory below it. `/` stands for the root filesystem only, so list other mounts separately.
 
 ## RPC debug log
 
@@ -278,16 +310,18 @@ Useful endpoints:
 | Endpoint | Purpose |
 |---|---|
 | `/health` | Process/config health |
-| `/ready` | Health plus backend socket probes |
+| `/ready` | Asks every backend for its version; `503` when a configured one does not answer |
 | `/metrics` | Prometheus text metrics |
 | `/api/version` | Binary and Go runtime version |
 | `/api/status` | Proxy status, counters and backend probes |
 | `/api/config` | Sanitized effective config, no token value |
 | `/api/backends` | Backend list, tokens redacted |
 | `/api/backends/<name>` | One backend plus live probe |
-| `/api/probe` | Live socket probe for all backends |
+| `/api/probe` | Live RPC probe for all backends |
 | `/api/system` | CPU, RAM, load, uptime and disk summary |
 | `/api/system/disk?path=/home` | Disk usage for an allowed path |
+
+Probes call `system.client_version`, run in parallel and are cached for 5 seconds. A recent answer to normal traffic counts as a probe.
 
 By default `/api/backends` does not expose SCGI addresses. Set:
 
@@ -307,6 +341,14 @@ rpc_local_requests_total
 rpc_backend_up{backend="rt1"}
 rpc_backend_requests_total{backend="rt1"}
 rpc_backend_errors_total{backend="rt1"}
+rpc_rejected_total
+rpc_backend_suspended{backend="rt1"}
+rpc_backend_inflight{backend="rt1"}
+rpc_backend_timeouts_total{backend="rt1"}
+rpc_backend_client_aborts_total{backend="rt1"}
+rpc_backend_fast_failures_total{backend="rt1"}
+rpc_backend_duration_seconds_sum{backend="rt1"}
+rpc_backend_duration_seconds_count{backend="rt1"}
 ```
 
 ## Access log
@@ -357,14 +399,14 @@ rtorrent-scgi-proxy --env-file /etc/rtorrent-scgi-proxy.env
 
 ## Startup diagnostics
 
-At service start the proxy writes a one-time diagnostic block to journald. It includes config source, listeners, timeout values, limits, system proxy/debug settings and a TCP connectivity probe for each backend. Tokens are never printed.
+At service start the proxy writes a one-time diagnostic block to journald. It includes config source, listeners, timeout values, limits, system proxy/debug settings and an RPC probe of each backend. Tokens are never printed.
 
 Example:
 
 ```text
 startup timeouts scgi_connect=5s scgi_read=15s scgi_write=30s
-startup backend name=rt1 network=tcp address=127.0.0.1:5000 uri=/RPC2 read_only=false token=global probe=tcp_connect status=ok connect_time=1ms
-startup backend name=rt2 network=tcp address=127.0.0.1:5001 uri=/RPC2 read_only=false token=global probe=tcp_connect status=error connect_time=5s error="dial tcp 127.0.0.1:5001: i/o timeout"
+startup backend name=rt1 network=tcp address=127.0.0.1:5000 uri=/RPC2 read_only=false token=global probe=rpc probe_time=1ms status=ok
+startup backend name=rt2 network=tcp address=127.0.0.1:5001 uri=/RPC2 read_only=false token=global probe=rpc probe_time=5s status=error error="dial tcp 127.0.0.1:5001: i/o timeout"
 ```
 
 YAML:
@@ -386,7 +428,7 @@ Disable it with `startup_diagnostics: false` or `STARTUP_DIAGNOSTICS=false`.
 ```sh
 go test ./...
 ./scripts/build.sh
-VERSION=1.3.5 ./scripts/build-dist.sh
+VERSION=1.4.0 ./scripts/build-dist.sh
 ```
 
 `build-dist.sh` writes versioned binaries to `dist/` and updates the `rtorrent-scgi-proxy-linux-amd64` symlink.
@@ -438,4 +480,4 @@ ExecStart=/usr/local/bin/rtorrent-scgi-proxy --env-file /etc/rtorrent-scgi-proxy
 
 ## Graceful shutdown
 
-On `SIGTERM` or `Ctrl+C`, the proxy stops accepting new connections, lets active requests finish, shuts down the control API, and exits.
+On `SIGTERM` or `Ctrl+C`, the proxy stops accepting new connections, lets active requests finish for up to `SHUTDOWN_TIMEOUT`, shuts down the control API, and exits.

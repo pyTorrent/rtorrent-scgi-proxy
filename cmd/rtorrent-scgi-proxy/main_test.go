@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -53,7 +54,7 @@ func TestParseSCGIHeaders(t *testing.T) {
 
 func TestBuildSCGIRequestRoundTrip(t *testing.T) {
 	body := []byte("<methodCall/>")
-	req, err := buildSCGIRequest(map[string]string{
+	req, err := testRequest(map[string]string{
 		"CONTENT_LENGTH": "999",
 		"SCGI":           "1",
 		"REQUEST_URI":    "/RPC2",
@@ -128,7 +129,7 @@ func TestEndToEndProxy(t *testing.T) {
 			upstreamDone <- unexpectedErr("REQUEST_URI", h["REQUEST_URI"])
 			return
 		}
-		cl, err := parseContentLength(h["CONTENT_LENGTH"], 1024)
+		cl, err := strconv.Atoi(h["CONTENT_LENGTH"])
 		if err != nil {
 			upstreamDone <- err
 			return
@@ -166,7 +167,7 @@ func TestEndToEndProxy(t *testing.T) {
 	go func() {
 		conn, err := proxy.Accept()
 		if err == nil {
-			handleConn(conn, cfg, rules, nil)
+			testServer(t, cfg, rules).handleConn(conn)
 		}
 	}()
 
@@ -176,7 +177,7 @@ func TestEndToEndProxy(t *testing.T) {
 	}
 	defer client.Close()
 
-	req, err := buildSCGIRequest(map[string]string{
+	req, err := testRequest(map[string]string{
 		"CONTENT_LENGTH": "0",
 		"SCGI":           "1",
 		"REQUEST_URI":    "/proxy/secret",
@@ -208,47 +209,14 @@ func unexpectedErr(field, got string) error {
 }
 
 func TestLocalSystemProxyMethods(t *testing.T) {
-	server, client := net.Pipe()
-	defer client.Close()
-
 	cfg := Config{SystemProxyEnabled: true, SystemProxyDiskPaths: "/"}
-	body := []byte(`<?xml version="1.0"?><methodCall><methodName>proxy.system.load</methodName></methodCall>`)
-
-	done := make(chan error, 1)
-	go func() {
-		handled, err := handleLocalSystemMethod(server, cfg, body)
-		server.Close()
-		if err != nil {
-			done <- err
-			return
+	for _, m := range []string{"info", "load", "cpu", "mem", "disk", "uptime"} {
+		v, handled, err := localSystemMethod(cfg, "proxy.system."+m, nil)
+		if err != nil || !handled || len(v) == 0 {
+			t.Fatalf("%s: value=%v handled=%t err=%v", m, v, handled, err)
 		}
-		if !handled {
-			done <- unexpectedError("method was not handled")
-			return
-		}
-		done <- nil
-	}()
-
-	resp, err := io.ReadAll(client)
-	if err != nil {
-		t.Fatalf("client read: %v", err)
 	}
-	if err := <-done; err != nil {
-		t.Fatalf("handleLocalSystemMethod: %v", err)
-	}
-	if !strings.Contains(string(resp), "Status: 200 OK") || !strings.Contains(string(resp), "load1") {
-		t.Fatalf("unexpected response: %q", resp)
-	}
-}
-
-func TestLocalSystemProxyUnknownMethodFallsThrough(t *testing.T) {
-	cfg := Config{SystemProxyEnabled: true, SystemProxyDiskPaths: "/"}
-	body := []byte(`<?xml version="1.0"?><methodCall><methodName>d.multicall2</methodName></methodCall>`)
-	handled, err := handleLocalSystemMethod(nil, cfg, body)
-	if err != nil {
-		t.Fatalf("handleLocalSystemMethod returned error: %v", err)
-	}
-	if handled {
+	if _, handled, _ := localSystemMethod(cfg, "d.multicall2", nil); handled {
 		t.Fatal("unknown method should be forwarded to upstream")
 	}
 }
@@ -346,7 +314,7 @@ func TestEndToEndNamedBackend(t *testing.T) {
 			namedDone <- unexpectedErr("REQUEST_URI", h["REQUEST_URI"])
 			return
 		}
-		cl, err := parseContentLength(h["CONTENT_LENGTH"], 1024)
+		cl, err := strconv.Atoi(h["CONTENT_LENGTH"])
 		if err != nil {
 			namedDone <- err
 			return
@@ -370,6 +338,7 @@ func TestEndToEndNamedBackend(t *testing.T) {
 		TargetNetwork:   "tcp",
 		TargetAddress:   upstreamDefault.Addr().String(),
 		TargetURI:       "/RPC2",
+		AllowNet:        "127.0.0.1",
 		BackendsConfig:  "rt2=tcp://" + upstreamNamed.Addr().String(),
 		ReadTimeout:     time.Second,
 		WriteTimeout:    time.Second,
@@ -388,7 +357,7 @@ func TestEndToEndNamedBackend(t *testing.T) {
 	go func() {
 		conn, err := proxy.Accept()
 		if err == nil {
-			handleConn(conn, cfg, rules, nil)
+			testServer(t, cfg, rules).handleConn(conn)
 		}
 	}()
 
@@ -398,7 +367,7 @@ func TestEndToEndNamedBackend(t *testing.T) {
 	}
 	defer client.Close()
 
-	req, err := buildSCGIRequest(map[string]string{
+	req, err := testRequest(map[string]string{
 		"CONTENT_LENGTH": "0",
 		"SCGI":           "1",
 		"REQUEST_URI":    "/proxy/secret/rt2",
@@ -427,7 +396,7 @@ func TestRPCDebugLogRedactsTokenAndLogsMethod(t *testing.T) {
 		DebugRPCEnabled: true,
 		rpcLogger:       log.New(&out, "", 0),
 	}
-	logRPCRequest(cfg, "127.0.0.1:1234", "rt1", "/proxy/super-secret/rt1", "d.multicall2", []string{"sensitive"}, 123, false)
+	logRPCRequest(cfg, "127.0.0.1:1234", "rt1", "/proxy/super-secret/rt1", "d.multicall2", []string{"sensitive"}, 123, "upstream")
 	line := out.String()
 	if !strings.Contains(line, `backend="rt1"`) || !strings.Contains(line, `method="d.multicall2"`) || !strings.Contains(line, "handled=upstream") {
 		t.Fatalf("missing expected fields: %q", line)
@@ -447,7 +416,7 @@ func TestRPCDebugLogCanIncludeParamsExplicitly(t *testing.T) {
 		RPCLogIncludeParams: true,
 		rpcLogger:           log.New(&out, "", 0),
 	}
-	logRPCRequest(cfg, "127.0.0.1:1234", "default", "/proxy/token", "proxy.system.disk", []string{"/home"}, 50, true)
+	logRPCRequest(cfg, "127.0.0.1:1234", "default", "/proxy/token", "proxy.system.disk", []string{"/home"}, 50, "local")
 	line := out.String()
 	if !strings.Contains(line, `params="/home"`) || !strings.Contains(line, "handled=local") {
 		t.Fatalf("missing params/local fields: %q", line)
@@ -532,7 +501,7 @@ backends:
 func TestLogRedactsParamsForConfiguredMethods(t *testing.T) {
 	var out bytes.Buffer
 	cfg := Config{DebugRPCEnabled: true, RPCLogIncludeParams: true, RPCLogRedactMethods: []string{"system.*"}, rpcLogger: log.New(&out, "", 0)}
-	logRPCRequest(cfg, "127.0.0.1:1", "default", "/proxy/token", "system.method.set_key", []string{"secret"}, 1, false)
+	logRPCRequest(cfg, "127.0.0.1:1", "default", "/proxy/token", "system.method.set_key", []string{"secret"}, 1, "upstream")
 	line := out.String()
 	if strings.Contains(line, "secret") || !strings.Contains(line, "<redacted>") {
 		t.Fatalf("params not redacted: %q", line)
@@ -612,7 +581,7 @@ func TestControlAPIAllowsLocalWithoutTokenWhenConfigured(t *testing.T) {
 func TestAccessLogIncludesControlPath(t *testing.T) {
 	var out bytes.Buffer
 	cfg := Config{AccessLogEnabled: true, accessLogger: log.New(&out, "", 0)}
-	logAccess(cfg, "control", "127.0.0.1:1", "", "GET", "/api/status", "", 200, time.Millisecond, 12, 0)
+	logAccess(cfg, accessEntry{kind: "control", remote: "127.0.0.1:1", method: "GET", path: "/api/status", status: 200, responseBytes: 12})
 	line := out.String()
 	if !strings.Contains(line, `type="control"`) || !strings.Contains(line, `path="/api/status"`) || !strings.Contains(line, "status=200") {
 		t.Fatalf("unexpected access log: %q", line)

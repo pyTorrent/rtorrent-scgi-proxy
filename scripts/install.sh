@@ -14,7 +14,7 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
 
-BIN_PATH="$(VERSION="${VERSION:-1.3.5}" ./scripts/build-dist.sh)"
+BIN_PATH="$(VERSION="${VERSION:-1.4.0}" ./scripts/build-dist.sh)"
 install -m 0755 "$BIN_PATH" /usr/local/bin/rtorrent-scgi-proxy
 
 install -d -m 0750 -o root -g "$SERVICE_GROUP" "$CONFIG_DIR"

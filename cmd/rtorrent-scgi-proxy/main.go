@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"encoding/xml"
@@ -15,9 +14,9 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +74,14 @@ type Config struct {
 	ControlAPIAllowNet       string
 	ControlAPIExposeBackends bool
 	metrics                  *Metrics
+	targetExplicit           bool
+	ResponseTimeout          time.Duration
+	RequestTimeout           time.Duration
+	QueueTimeout             time.Duration
+	ShutdownTimeout          time.Duration
+	ClientAbortDetection     bool
+	FailureThreshold         int
+	FailureCooldown          time.Duration
 }
 
 type Backend struct {
@@ -84,14 +91,9 @@ type Backend struct {
 	URI      string
 	Token    string
 	ReadOnly bool
-}
-
-type Metrics struct {
-	RequestsTotal   atomic.Uint64
-	ErrorsTotal     atomic.Uint64
-	LocalTotal      atomic.Uint64
-	BackendRequests sync.Map // name -> *atomic.Uint64
-	BackendErrors   sync.Map // name -> *atomic.Uint64
+	// Implicit marks the built-in default backend that nobody configured. It keeps working
+	// for old setups but does not make the proxy report itself as not ready.
+	Implicit bool
 }
 
 type AllowRule struct {
@@ -118,100 +120,6 @@ func main() {
 	}
 	if err := runServer(cfg); err != nil {
 		log.Fatalf("server error: %v", err)
-	}
-}
-
-func runServer(cfg Config) error {
-	allowRule, err := parseAllowRules(cfg.AllowNet)
-	if err != nil {
-		return fmt.Errorf("ALLOW_NET error: %w", err)
-	}
-
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("listen error on %s: %w", cfg.ListenAddr, err)
-	}
-	defer ln.Close()
-
-	if err := cfg.setupRPCLogger(); err != nil {
-		return fmt.Errorf("RPC log error: %w", err)
-	}
-	if cfg.rpcLogFile != nil {
-		defer cfg.rpcLogFile.Close()
-	}
-	if err := cfg.setupAccessLogger(); err != nil {
-		return fmt.Errorf("access log error: %w", err)
-	}
-	if cfg.accessLogFile != nil {
-		defer cfg.accessLogFile.Close()
-	}
-	cfg.metrics = &Metrics{}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	var control *http.Server
-	if cfg.ControlListenAddr != "" && (cfg.HealthcheckEnabled || cfg.MetricsEnabled || cfg.ControlAPIEnabled) {
-		control = startControlServer(ctx, cfg)
-	}
-
-	log.Printf("rtorrent-scgi-proxy version=%s listening=%s control=%s backends=%s allow=%s system_proxy=%t debug_rpc=%t",
-		version, cfg.ListenAddr, cfg.ControlListenAddr, backendNames(cfg.Backends), cfg.AllowNet, cfg.SystemProxyEnabled, cfg.DebugRPCEnabled)
-	if cfg.StartupDiagnostics {
-		logStartupDiagnostics(cfg)
-	}
-
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-
-	var wg sync.WaitGroup
-	var globalSem chan struct{}
-	if cfg.MaxConcurrentRequests > 0 {
-		globalSem = make(chan struct{}, cfg.MaxConcurrentRequests)
-	}
-	backendSems := map[string]chan struct{}{}
-	if cfg.MaxConcurrentPerBackend > 0 {
-		for name := range cfg.Backends {
-			backendSems[name] = make(chan struct{}, cfg.MaxConcurrentPerBackend)
-		}
-	}
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				wg.Wait()
-				if control != nil {
-					shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = control.Shutdown(shutdownCtx)
-					cancel()
-				}
-				return nil
-			default:
-				log.Printf("accept error: %v", err)
-				continue
-			}
-		}
-		if globalSem != nil {
-			select {
-			case globalSem <- struct{}{}:
-			default:
-				writeSimpleResponse(conn, "503 Service Unavailable", "too many concurrent requests\n")
-				conn.Close()
-				continue
-			}
-		}
-		wg.Add(1)
-		go func(c net.Conn) {
-			defer wg.Done()
-			if globalSem != nil {
-				defer func() { <-globalSem }()
-			}
-			handleConn(c, cfg, allowRule, backendSems)
-		}(conn)
 	}
 }
 
@@ -282,6 +190,10 @@ Security and limits:
   MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_CONCURRENT_REQUESTS, MAX_CONCURRENT_PER_BACKEND
   SCGI_CONNECT_TIMEOUT, SCGI_READ_TIMEOUT, SCGI_WRITE_TIMEOUT
 
+Slow or hung rTorrent:
+  SCGI_RESPONSE_TIMEOUT, REQUEST_TIMEOUT, QUEUE_TIMEOUT, SHUTDOWN_TIMEOUT
+  BACKEND_FAILURE_THRESHOLD, BACKEND_FAILURE_COOLDOWN, CLIENT_ABORT_DETECTION
+
 Local system XML-RPC:
   SYSTEM_PROXY_ENABLED, SYSTEM_PROXY_DISK_PATHS
 
@@ -297,7 +209,7 @@ Access logging:
   ACCESS_LOG_ENABLED, ACCESS_LOG_PATH, ACCESS_LOG_INCLUDE_HEALTH, ACCESS_LOG_INCLUDE_METRICS
 
 Startup diagnostics:
-  STARTUP_DIAGNOSTICS=true logs one-time startup diagnostics and backend TCP probes.
+  STARTUP_DIAGNOSTICS=true logs one-time startup diagnostics and backend probes.
 
 Routes:
   /proxy/<TOKEN>           Default backend
@@ -312,21 +224,18 @@ func fprintf(out io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(out, format, args...)
 }
 
-func loadConfig() Config {
-	return loadConfigWithFiles("", "")
-}
-
 func loadConfigWithFiles(configPath, envPath string) Config {
 	if envPath == "" {
 		envPath = strings.TrimSpace(os.Getenv("ENV_FILE"))
 	}
 	fileVals := map[string]string{}
+	envVals := map[string]string{}
 	if envPath != "" {
 		vals, err := readKeyValueFile(envPath)
 		if err != nil {
 			log.Fatalf("ENV_FILE error: %v", err)
 		}
-		mergeMap(fileVals, vals)
+		envVals = vals
 	}
 	if configPath == "" {
 		configPath = strings.TrimSpace(os.Getenv("CONFIG_FILE"))
@@ -338,7 +247,10 @@ func loadConfigWithFiles(configPath, envPath string) Config {
 		}
 		mergeMap(fileVals, vals)
 	}
+	mergeMap(fileVals, envVals) // the .env file wins over the config file
+	known := map[string]bool{"CONFIG_FILE": true, "ENV_FILE": true}
 	get := func(key, def string) string {
+		known[key] = true
 		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
 		}
@@ -347,7 +259,8 @@ func loadConfigWithFiles(configPath, envPath string) Config {
 		}
 		return def
 	}
-	return Config{
+	writeTimeout := get("SCGI_WRITE_TIMEOUT", get("WRITE_TIMEOUT", "30s"))
+	cfg := Config{
 		ConfigFile:               configPath,
 		EnvFile:                  envPath,
 		ListenAddr:               get("LISTEN_ADDR", "127.0.0.1:5050"),
@@ -359,7 +272,7 @@ func loadConfigWithFiles(configPath, envPath string) Config {
 		BackendTokensConfig:      get("BACKEND_TOKENS", ""),
 		AllowNet:                 get("ALLOW_NET", "127.0.0.1"),
 		ReadTimeout:              durationValue("SCGI_READ_TIMEOUT", get("SCGI_READ_TIMEOUT", get("READ_TIMEOUT", "15s")), 15*time.Second),
-		WriteTimeout:             durationValue("SCGI_WRITE_TIMEOUT", get("SCGI_WRITE_TIMEOUT", get("WRITE_TIMEOUT", "30s")), 30*time.Second),
+		WriteTimeout:             durationValue("SCGI_WRITE_TIMEOUT", writeTimeout, 30*time.Second),
 		DialTimeout:              durationValue("SCGI_CONNECT_TIMEOUT", get("SCGI_CONNECT_TIMEOUT", get("DIAL_TIMEOUT", "5s")), 5*time.Second),
 		MaxHeaderBytes:           intValue("MAX_HEADER_BYTES", get("MAX_HEADER_BYTES", "65536"), 64*1024),
 		MaxContentBytes:          intValue("MAX_BODY_BYTES", get("MAX_BODY_BYTES", get("MAX_CONTENT_BYTES", "10485760")), 10*1024*1024),
@@ -388,7 +301,32 @@ func loadConfigWithFiles(configPath, envPath string) Config {
 		ControlAPITokenRequired:  boolValue("CONTROL_API_TOKEN_REQUIRED", get("CONTROL_API_TOKEN_REQUIRED", "false"), false),
 		ControlAPIAllowNet:       get("CONTROL_API_ALLOW_NET", get("ALLOW_NET", "127.0.0.1")),
 		ControlAPIExposeBackends: boolValue("CONTROL_API_EXPOSE_BACKEND_ADDRESSES", get("CONTROL_API_EXPOSE_BACKEND_ADDRESSES", "false"), false),
+		// Before this option existed the write timeout also limited waiting for an answer.
+		ResponseTimeout:      durationValue("SCGI_RESPONSE_TIMEOUT", get("SCGI_RESPONSE_TIMEOUT", get("RESPONSE_TIMEOUT", writeTimeout)), 30*time.Second),
+		RequestTimeout:       durationValue("REQUEST_TIMEOUT", get("REQUEST_TIMEOUT", "5m"), 5*time.Minute),
+		QueueTimeout:         durationValue("QUEUE_TIMEOUT", get("QUEUE_TIMEOUT", "2s"), 2*time.Second),
+		ShutdownTimeout:      durationValue("SHUTDOWN_TIMEOUT", get("SHUTDOWN_TIMEOUT", "20s"), 20*time.Second),
+		ClientAbortDetection: boolValue("CLIENT_ABORT_DETECTION", get("CLIENT_ABORT_DETECTION", "true"), true),
+		FailureThreshold:     intValue("BACKEND_FAILURE_THRESHOLD", get("BACKEND_FAILURE_THRESHOLD", "5"), 5),
+		FailureCooldown:      durationValue("BACKEND_FAILURE_COOLDOWN", get("BACKEND_FAILURE_COOLDOWN", "5s"), 5*time.Second),
 	}
+	cfg.targetExplicit = strings.TrimSpace(os.Getenv("TARGET_ADDRESS")) != "" || strings.TrimSpace(fileVals["TARGET_ADDRESS"]) != ""
+	for _, key := range sortedKeys(fileVals) {
+		if !known[key] {
+			// A misspelled security option would otherwise be silently off.
+			log.Printf("config warning: unknown option %s is ignored", key)
+		}
+	}
+	return cfg
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func mergeMap(dst, src map[string]string) {
@@ -405,10 +343,11 @@ func (c *Config) validate() error {
 		return errors.New("TOKEN must not contain slash, NUL or newlines")
 	}
 	backends, err := parseBackends(c.BackendsConfig, Backend{
-		Name:    "default",
-		Network: c.TargetNetwork,
-		Address: c.TargetAddress,
-		URI:     c.TargetURI,
+		Name:     "default",
+		Network:  c.TargetNetwork,
+		Address:  c.TargetAddress,
+		URI:      c.TargetURI,
+		Implicit: strings.TrimSpace(c.BackendsConfig) != "" && !c.targetExplicit,
 	})
 	if err != nil {
 		return err
@@ -437,6 +376,26 @@ func (c *Config) validate() error {
 		backends[name] = b
 	}
 	c.Backends = backends
+	for name, d := range map[string]time.Duration{
+		"SCGI_READ_TIMEOUT": c.ReadTimeout, "SCGI_WRITE_TIMEOUT": c.WriteTimeout,
+		"SCGI_CONNECT_TIMEOUT": c.DialTimeout,
+	} {
+		if d <= 0 {
+			return fmt.Errorf("%s must be greater than 0", name)
+		}
+	}
+	if c.ResponseTimeout < 0 || c.RequestTimeout < 0 || c.QueueTimeout < 0 || c.ShutdownTimeout < 0 || c.FailureThreshold < 0 || c.FailureCooldown < 0 {
+		return errors.New("timeouts and BACKEND_FAILURE_* must not be negative")
+	}
+	if c.FailureThreshold > 0 && c.FailureCooldown == 0 {
+		return errors.New("BACKEND_FAILURE_COOLDOWN must be greater than 0 when BACKEND_FAILURE_THRESHOLD is set")
+	}
+	if _, err := parseAllowRules(c.AllowNet); err != nil {
+		return fmt.Errorf("ALLOW_NET error: %w", err)
+	}
+	if _, _, err := net.SplitHostPort(c.ListenAddr); c.ListenAddr != "" && err != nil {
+		return fmt.Errorf("LISTEN_ADDR must be host:port: %w", err)
+	}
 	if c.MaxHeaderBytes < 1024 || c.MaxHeaderBytes > 1024*1024 {
 		return errors.New("MAX_HEADER_BYTES must be between 1024 and 1048576")
 	}
@@ -546,287 +505,11 @@ func (c *Config) setupAccessLogger() error {
 	return nil
 }
 
-func handleConn(client net.Conn, cfg Config, allow AllowRules, backendSems map[string]chan struct{}) {
-	defer client.Close()
-
-	accessStarted := time.Now()
-	accessStatus := 0
-	accessBackend := ""
-	accessMethod := ""
-	accessRoute := ""
-	accessHandled := ""
-	accessReqBytes := 0
-	defer func() {
-		if accessStatus == 0 {
-			accessStatus = 500
-		}
-		logAccess(cfg, "rpc", client.RemoteAddr().String(), accessBackend, "SCGI", accessRoute, accessMethod, accessStatus, time.Since(accessStarted), 0, accessReqBytes, accessHandled)
-	}()
-
-	if cfg.Backends == nil {
-		backends, err := parseBackends(cfg.BackendsConfig, Backend{Name: "default", Network: cfg.TargetNetwork, Address: cfg.TargetAddress, URI: cfg.TargetURI})
-		if err != nil {
-			accessStatus = 500
-			writeSimpleResponse(client, "500 Internal Server Error", "invalid backend config\n")
-			log.Printf("backend config error: %v", err)
-			return
-		}
-		cfg.Backends = backends
-	}
-
-	remoteIP, _, err := net.SplitHostPort(client.RemoteAddr().String())
-	if err != nil || !allow.Allows(net.ParseIP(remoteIP)) {
-		accessStatus = 403
-		writeSimpleResponse(client, "403 Forbidden", "source ip not allowed\n")
-		log.Printf("blocked remote=%s", client.RemoteAddr())
-		return
-	}
-
-	_ = client.SetReadDeadline(time.Now().Add(cfg.ReadTimeout))
-	br := bufio.NewReader(client)
-
-	headersRaw, err := readNetstring(br, cfg.MaxHeaderBytes)
-	if err != nil {
-		accessStatus = 400
-		writeSimpleResponse(client, "400 Bad Request", "invalid scgi netstring\n")
-		log.Printf("netstring error remote=%s err=%v", client.RemoteAddr(), err)
-		return
-	}
-
-	headers, err := parseSCGIHeaders(headersRaw)
-	if err != nil {
-		accessStatus = 400
-		writeSimpleResponse(client, "400 Bad Request", "invalid scgi headers\n")
-		log.Printf("header error remote=%s err=%v", client.RemoteAddr(), err)
-		return
-	}
-
-	cl, err := parseContentLength(headers["CONTENT_LENGTH"], cfg.MaxContentBytes)
-	if err != nil {
-		accessStatus = 400
-		writeSimpleResponse(client, "400 Bad Request", "invalid content length\n")
-		return
-	}
-
-	body := make([]byte, cl)
-	accessReqBytes = cl
-	if _, err := io.ReadFull(br, body); err != nil {
-		accessStatus = 400
-		writeSimpleResponse(client, "400 Bad Request", "could not read body\n")
-		return
-	}
-
-	accessRoute = redactTokenInProxyURI(headers["REQUEST_URI"])
-	token, backendName, err := extractRoute(headers["REQUEST_URI"])
-	if err != nil {
-		accessStatus = 403
-		writeSimpleResponse(client, "403 Forbidden", "invalid route\n")
-		log.Printf("invalid route remote=%s", client.RemoteAddr())
-		return
-	}
-
-	accessBackend = backendName
-	backend, ok := cfg.Backends[backendName]
-	if !ok {
-		accessStatus = 404
-		writeSimpleResponse(client, "404 Not Found", "unknown backend\n")
-		log.Printf("unknown backend remote=%s backend=%s", client.RemoteAddr(), backendName)
-		return
-	}
-	if !tokenAllowed(token, cfg.Token, backend.Token) {
-		accessStatus = 403
-		writeSimpleResponse(client, "403 Forbidden", "invalid token\n")
-		log.Printf("invalid token remote=%s backend=%s", client.RemoteAddr(), backendName)
-		return
-	}
-	if sem := backendSems[backendName]; sem != nil {
-		select {
-		case sem <- struct{}{}:
-			defer func() { <-sem }()
-		default:
-			accessStatus = 503
-			writeSimpleResponse(client, "503 Service Unavailable", "too many concurrent requests for backend\n")
-			return
-		}
-	}
-
-	rpcMethod, rpcParams, rpcParseErr := parseXMLRPCMethod(body)
-	if rpcParseErr != nil {
-		rpcMethod = "<invalid-xmlrpc>"
-	}
-	accessMethod = rpcMethod
-
-	if err := checkRPCPolicy(cfg, backend, rpcMethod); err != nil {
-		metricError(cfg, backendName)
-		accessHandled = "upstream"
-		logRPCRequest(cfg, client.RemoteAddr().String(), backendName, headers["REQUEST_URI"], rpcMethod, rpcParams, len(body), false)
-		accessStatus = 200
-		accessHandled = "fault"
-		writeXMLRPCFault(client, -32601, err.Error())
-		return
-	}
-
-	if cfg.SystemProxyEnabled {
-		handled, err := handleLocalSystemMethod(client, cfg, body)
-		if err != nil {
-			logRPCRequest(cfg, client.RemoteAddr().String(), backendName, headers["REQUEST_URI"], rpcMethod, rpcParams, len(body), true)
-			accessStatus = 200
-			accessHandled = "fault"
-			writeXMLRPCFault(client, -32500, err.Error())
-			log.Printf("system proxy error remote=%s err=%v", client.RemoteAddr(), err)
-			return
-		}
-		if handled {
-			accessStatus = 200
-			accessHandled = "local"
-			metricLocal(cfg)
-			logRPCRequest(cfg, client.RemoteAddr().String(), backendName, headers["REQUEST_URI"], rpcMethod, rpcParams, len(body), true)
-			return
-		}
-	}
-
-	logRPCRequest(cfg, client.RemoteAddr().String(), backendName, headers["REQUEST_URI"], rpcMethod, rpcParams, len(body), false)
-
-	rewritten := cloneMap(headers)
-	rewritten["REQUEST_URI"] = backend.URI
-	rewritten["DOCUMENT_URI"] = backend.URI
-	rewritten["SCRIPT_NAME"] = backend.URI
-	rewritten["PATH_INFO"] = ""
-	rewritten["QUERY_STRING"] = ""
-
-	outReq, err := buildSCGIRequest(rewritten, body)
-	if err != nil {
-		accessStatus = 500
-		writeSimpleResponse(client, "500 Internal Server Error", "could not build upstream request\n")
-		log.Printf("build request error: %v", err)
-		return
-	}
-
-	upstream, err := net.DialTimeout(backend.Network, backend.Address, cfg.DialTimeout)
-	if err != nil {
-		metricError(cfg, backendName)
-		accessStatus = 502
-		writeSimpleResponse(client, "502 Bad Gateway", "upstream connect failed\n")
-		log.Printf("upstream dial error backend=%s target=%s:%s err=%v", backend.Name, backend.Network, backend.Address, err)
-		return
-	}
-	defer upstream.Close()
-
-	_ = upstream.SetDeadline(time.Now().Add(cfg.WriteTimeout))
-	if _, err := upstream.Write(outReq); err != nil {
-		metricError(cfg, backendName)
-		accessStatus = 502
-		writeSimpleResponse(client, "502 Bad Gateway", "upstream write failed\n")
-		log.Printf("upstream write error: %v", err)
-		return
-	}
-
-	_ = client.SetWriteDeadline(time.Now().Add(cfg.WriteTimeout))
-	metricRequest(cfg, backendName)
-	if _, err := io.Copy(client, upstream); err != nil {
-		accessStatus = 502
-		metricError(cfg, backendName)
-		log.Printf("copy error remote=%s err=%v", client.RemoteAddr(), err)
-		return
-	}
-	accessStatus = 200
-}
-
-func logRPCRequest(cfg Config, remote, backend, uri, method string, params []string, bodyBytes int, local bool) {
-	if !cfg.DebugRPCEnabled || cfg.rpcLogger == nil {
-		return
-	}
-	fields := []string{
-		"remote=" + safeLogValue(remote),
-		"backend=" + safeLogValue(backend),
-		"route=" + safeLogValue(redactTokenInProxyURI(uri)),
-		"method=" + safeLogValue(method),
-		"body_bytes=" + strconv.Itoa(bodyBytes),
-	}
-	if local {
-		fields = append(fields, "handled=local")
-	} else {
-		fields = append(fields, "handled=upstream")
-	}
-	if cfg.RPCLogIncludeParams {
-		paramValue := strings.Join(params, ",")
-		if matchesAny(method, cfg.RPCLogRedactMethods) {
-			paramValue = "<redacted>"
-		}
-		fields = append(fields, "params="+safeLogValue(paramValue))
-	}
-	cfg.rpcLogger.Println(strings.Join(fields, " "))
-}
-
-func logAccess(cfg Config, kind, remote, backend, method, path, rpcMethod string, status int, duration time.Duration, responseBytes, requestBytes int, handledOpt ...string) {
-	if !cfg.AccessLogEnabled || cfg.accessLogger == nil {
-		return
-	}
-	handled := ""
-	if len(handledOpt) > 0 {
-		handled = handledOpt[0]
-	}
-	fields := []string{
-		"type=" + safeLogValue(kind),
-		"remote=" + safeLogValue(remote),
-		"method=" + safeLogValue(method),
-		"path=" + safeLogValue(redactTokenInProxyURI(path)),
-		"status=" + strconv.Itoa(status),
-		"duration_ms=" + strconv.FormatInt(duration.Milliseconds(), 10),
-	}
-	if backend != "" {
-		fields = append(fields, "backend="+safeLogValue(backend))
-	}
-	if rpcMethod != "" {
-		fields = append(fields, "rpc_method="+safeLogValue(rpcMethod))
-	}
-	if handled != "" {
-		fields = append(fields, "handled="+safeLogValue(handled))
-	}
-	if requestBytes > 0 {
-		fields = append(fields, "request_bytes="+strconv.Itoa(requestBytes))
-	}
-	if responseBytes > 0 {
-		fields = append(fields, "response_bytes="+strconv.Itoa(responseBytes))
-	}
-	cfg.accessLogger.Println(strings.Join(fields, " "))
-}
-
 func tokenAllowed(got, global, backendToken string) bool {
 	if backendToken != "" && constantTimeEqual(got, backendToken) {
 		return true
 	}
 	return global != "" && constantTimeEqual(got, global)
-}
-
-func checkRPCPolicy(cfg Config, b Backend, method string) error {
-	if method == "<invalid-xmlrpc>" || strings.TrimSpace(method) == "" {
-		return nil
-	}
-	if matchesAny(method, cfg.RPCDenyMethods) {
-		return fmt.Errorf("RPC method denied: %s", method)
-	}
-	if len(cfg.RPCAllowMethods) > 0 && !matchesAny(method, cfg.RPCAllowMethods) {
-		return fmt.Errorf("RPC method not allowed: %s", method)
-	}
-	if b.ReadOnly && !isReadOnlyRPCMethod(method) {
-		return fmt.Errorf("backend %s is read-only; method denied: %s", b.Name, method)
-	}
-	return nil
-}
-
-func isReadOnlyRPCMethod(method string) bool {
-	readPrefixes := []string{"d.", "t.", "f.", "p.", "throttle.", "view.", "cat.", "print", "download_list", "system.listMethods", "system.methodExist", "system.client_version", "system.library_version", "proxy.system."}
-	writeDenied := []string{"d.erase", "d.delete", "d.close", "d.open", "d.start", "d.stop", "d.pause", "d.resume", "d.set_", "d.custom.set", "f.set_", "t.set_", "p.set_", "load.", "execute.", "system.method.", "schedule", "event."}
-	if matchesAny(method, writeDenied) {
-		return false
-	}
-	for _, p := range readPrefixes {
-		if method == p || strings.HasPrefix(method, p) {
-			return true
-		}
-	}
-	return false
 }
 
 func matchesAny(method string, patterns []string) bool {
@@ -846,24 +529,6 @@ func matchesAny(method string, patterns []string) bool {
 		}
 	}
 	return false
-}
-
-func redactTokenInProxyURI(uri string) string {
-	path, query, hasQuery := strings.Cut(uri, "?")
-	const prefix = "/proxy/"
-	if !strings.HasPrefix(path, prefix) {
-		return path
-	}
-	rest := strings.TrimPrefix(path, prefix)
-	parts := strings.Split(rest, "/")
-	if len(parts) > 0 && parts[0] != "" {
-		parts[0] = "<redacted>"
-	}
-	out := prefix + strings.Join(parts, "/")
-	if hasQuery {
-		out += "?" + query
-	}
-	return out
 }
 
 func safeLogValue(v string) string {
@@ -964,58 +629,11 @@ func parseSCGIHeaders(payload []byte) (map[string]string, error) {
 	return headers, nil
 }
 
-func parseContentLength(s string, max int) (int, error) {
-	cl, err := strconv.Atoi(s)
-	if err != nil || cl < 0 || cl > max {
-		return 0, errors.New("invalid CONTENT_LENGTH")
-	}
-	return cl, nil
-}
-
-func buildSCGIRequest(headers map[string]string, body []byte) ([]byte, error) {
-	h := cloneMap(headers)
-	h["CONTENT_LENGTH"] = strconv.Itoa(len(body))
-	h["SCGI"] = "1"
-
-	keys := make([]string, 0, len(h))
-	for k := range h {
-		if k == "CONTENT_LENGTH" || k == "SCGI" {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	sortStrings(keys)
-
-	var hb bytes.Buffer
-	writePair(&hb, "CONTENT_LENGTH", h["CONTENT_LENGTH"])
-	writePair(&hb, "SCGI", "1")
-	for _, k := range keys {
-		v := h[k]
-		if strings.IndexByte(k, 0) >= 0 || strings.IndexByte(v, 0) >= 0 {
-			return nil, fmt.Errorf("header contains NUL: %q", k)
-		}
-		writePair(&hb, k, v)
-	}
-
-	var out bytes.Buffer
-	out.WriteString(strconv.Itoa(hb.Len()))
-	out.WriteByte(':')
-	out.Write(hb.Bytes())
-	out.WriteByte(',')
-	out.Write(body)
-	return out.Bytes(), nil
-}
-
 func writePair(b *bytes.Buffer, k, v string) {
 	b.WriteString(k)
 	b.WriteByte(0)
 	b.WriteString(v)
 	b.WriteByte(0)
-}
-
-func extractToken(uri string) (string, error) {
-	token, _, err := extractRoute(uri)
-	return token, err
 }
 
 func extractRoute(uri string) (string, string, error) {
@@ -1058,6 +676,7 @@ func parseBackends(spec string, fallback Backend) (map[string]Backend, error) {
 	if spec == "" {
 		return out, nil
 	}
+	seen := map[string]bool{}
 	for _, item := range strings.Split(spec, ",") {
 		item = strings.TrimSpace(item)
 		if item == "" {
@@ -1067,9 +686,10 @@ func parseBackends(spec string, fallback Backend) (map[string]Backend, error) {
 		if err != nil {
 			return nil, err
 		}
-		if _, exists := out[b.Name]; exists && b.Name != "default" {
+		if seen[b.Name] {
 			return nil, fmt.Errorf("duplicate backend: %s", b.Name)
 		}
+		seen[b.Name] = true
 		out[b.Name] = b
 	}
 	return out, nil
@@ -1157,43 +777,6 @@ func validateBackendName(name string) error {
 	return nil
 }
 
-func logStartupDiagnostics(cfg Config) {
-	log.Printf("startup config source config_file=%q env_file=%q", emptyDash(cfg.ConfigFile), emptyDash(cfg.EnvFile))
-	log.Printf("startup listener proxy=%s control=%s health_enabled=%t health_token_required=%t metrics_enabled=%t metrics_token_required=%t",
-		cfg.ListenAddr, emptyDash(cfg.ControlListenAddr), cfg.HealthcheckEnabled, cfg.HealthcheckTokenRequired, cfg.MetricsEnabled, cfg.MetricsTokenRequired)
-	log.Printf("startup security allow_net=%q token_configured=%t rpc_acl_allow=%s rpc_acl_deny=%s",
-		cfg.AllowNet, cfg.Token != "", patternSummary(cfg.RPCAllowMethods), patternSummary(cfg.RPCDenyMethods))
-	log.Printf("startup limits max_header_bytes=%d max_content_bytes=%d max_concurrent_requests=%d max_concurrent_per_backend=%d",
-		cfg.MaxHeaderBytes, cfg.MaxContentBytes, cfg.MaxConcurrentRequests, cfg.MaxConcurrentPerBackend)
-	log.Printf("startup timeouts scgi_connect=%s scgi_read=%s scgi_write=%s",
-		cfg.DialTimeout, cfg.ReadTimeout, cfg.WriteTimeout)
-	log.Printf("startup system_proxy enabled=%t disk_paths=%q", cfg.SystemProxyEnabled, cfg.SystemProxyDiskPaths)
-	log.Printf("startup debug_rpc enabled=%t path=%q include_params=%t redact_methods=%s",
-		cfg.DebugRPCEnabled, emptyDash(cfg.RPCLogPath), cfg.RPCLogIncludeParams, patternSummary(cfg.RPCLogRedactMethods))
-	log.Printf("startup access_log enabled=%t path=%q include_health=%t include_metrics=%t",
-		cfg.AccessLogEnabled, emptyDash(cfg.AccessLogPath), cfg.AccessLogIncludeHealth, cfg.AccessLogIncludeMetrics)
-	log.Printf("startup control_api enabled=%t allow_net=%q token_required=%t expose_backend_addresses=%t",
-		cfg.ControlAPIEnabled, cfg.ControlAPIAllowNet, cfg.ControlAPITokenRequired, cfg.ControlAPIExposeBackends)
-
-	names := strings.Split(backendNames(cfg.Backends), ",")
-	for _, name := range names {
-		if name == "" {
-			continue
-		}
-		b := cfg.Backends[name]
-		started := time.Now()
-		err := probeBackend(b, cfg.DialTimeout)
-		elapsed := time.Since(started)
-		if err != nil {
-			log.Printf("startup backend name=%s network=%s address=%s uri=%s read_only=%t token=%s probe=tcp_connect status=error connect_time=%s error=%q",
-				b.Name, b.Network, b.Address, b.URI, b.ReadOnly, backendTokenMode(cfg, b), elapsed.Round(time.Millisecond), err.Error())
-			continue
-		}
-		log.Printf("startup backend name=%s network=%s address=%s uri=%s read_only=%t token=%s probe=tcp_connect status=ok connect_time=%s",
-			b.Name, b.Network, b.Address, b.URI, b.ReadOnly, backendTokenMode(cfg, b), elapsed.Round(time.Millisecond))
-	}
-}
-
 func backendTokenMode(cfg Config, b Backend) string {
 	if b.Token != "" {
 		return "backend"
@@ -1223,15 +806,6 @@ func emptyDash(s string) string {
 		return "-"
 	}
 	return s
-}
-
-func backendNames(backends map[string]Backend) string {
-	names := make([]string, 0, len(backends))
-	for name := range backends {
-		names = append(names, name)
-	}
-	sortStrings(names)
-	return strings.Join(names, ",")
 }
 
 type AllowRules []AllowRule
@@ -1303,19 +877,6 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func cloneMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
-func writeSimpleResponse(w net.Conn, status, body string) {
-	resp := fmt.Sprintf("Status: %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", status, len(body), body)
-	_, _ = io.WriteString(w, resp)
-}
-
 func readKeyValueFile(path string) (map[string]string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -1361,7 +922,8 @@ func readConfigFile(path string) (map[string]string, error) {
 		indent := leadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
 
-		if strings.Contains(trimmed, "=") && indent == 0 {
+		// KEY=VALUE only when "=" comes first; a YAML value such as a base64 token may contain it too.
+		if eq, colon := strings.Index(trimmed, "="), strings.Index(trimmed, ":"); indent == 0 && eq >= 0 && (colon < 0 || eq < colon) {
 			kv, err := readKeyValueLine(trimmed, i+1)
 			if err != nil {
 				return nil, err
@@ -1780,7 +1342,7 @@ func setNameValue(s, name, val string) string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sortStrings(keys)
+	sort.Strings(keys)
 	parts := []string{}
 	for _, k := range keys {
 		parts = append(parts, k+"="+m[k])
@@ -1794,7 +1356,7 @@ func addCSV(s, val string) string {
 	for k := range set {
 		keys = append(keys, k)
 	}
-	sortStrings(keys)
+	sort.Strings(keys)
 	return strings.Join(keys, ",")
 }
 
@@ -1818,38 +1380,6 @@ func (w *accessLogResponseWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-func startControlServer(ctx context.Context, cfg Config) *http.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { handleHealth(w, r, cfg, false) })
-	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) { handleHealth(w, r, cfg, true) })
-	mux.HandleFunc("/api/backends", func(w http.ResponseWriter, r *http.Request) { handleAPIBackends(w, r, cfg) })
-	mux.HandleFunc("/api/backends/", func(w http.ResponseWriter, r *http.Request) { handleAPIBackendDetail(w, r, cfg) })
-	mux.HandleFunc("/api/version", func(w http.ResponseWriter, r *http.Request) { handleAPIVersion(w, r, cfg) })
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) { handleAPIStatus(w, r, cfg) })
-	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) { handleAPIConfig(w, r, cfg) })
-	mux.HandleFunc("/api/system", func(w http.ResponseWriter, r *http.Request) { handleAPISystem(w, r, cfg) })
-	mux.HandleFunc("/api/system/disk", func(w http.ResponseWriter, r *http.Request) { handleAPISystemDisk(w, r, cfg) })
-	mux.HandleFunc("/api/probe", func(w http.ResponseWriter, r *http.Request) { handleAPIProbe(w, r, cfg) })
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) { handleMetrics(w, r, cfg) })
-	handler := http.Handler(mux)
-	if cfg.AccessLogEnabled {
-		handler = accessLogMiddleware(cfg, handler)
-	}
-	srv := &http.Server{Addr: cfg.ControlListenAddr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		<-ctx.Done()
-		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = srv.Shutdown(c)
-		cancel()
-	}()
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("control server error: %v", err)
-		}
-	}()
-	return srv
-}
-
 func accessLogMiddleware(cfg Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !cfg.AccessLogIncludeHealth && (r.URL.Path == "/health" || r.URL.Path == "/ready") {
@@ -1867,7 +1397,7 @@ func accessLogMiddleware(cfg Config, next http.Handler) http.Handler {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		logAccess(cfg, "control", r.RemoteAddr, "", r.Method, r.URL.RequestURI(), "", status, time.Since(started), lrw.bytes, 0)
+		logAccess(cfg, accessEntry{kind: "control", remote: r.RemoteAddr, method: r.Method, path: r.URL.RequestURI(), status: status, duration: time.Since(started), responseBytes: lrw.bytes})
 	})
 }
 
@@ -1884,18 +1414,6 @@ func apiAllowed(r *http.Request, cfg Config) bool {
 	return true
 }
 
-func controlRemoteAllowed(r *http.Request, allowNet string) bool {
-	remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		remoteIP = r.RemoteAddr
-	}
-	rules, err := parseAllowRules(allowNet)
-	if err != nil {
-		return false
-	}
-	return rules.Allows(net.ParseIP(remoteIP))
-}
-
 func requireAPI(w http.ResponseWriter, r *http.Request, cfg Config) bool {
 	if apiAllowed(r, cfg) {
 		return true
@@ -1904,8 +1422,11 @@ func requireAPI(w http.ResponseWriter, r *http.Request, cfg Config) bool {
 	return false
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
+
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
@@ -1931,7 +1452,7 @@ func handleAPIBackends(w http.ResponseWriter, r *http.Request, cfg Config) {
 		Address  string `json:"address,omitempty"`
 	}
 	items := []item{}
-	for _, name := range strings.Split(backendNames(cfg.Backends), ",") {
+	for _, name := range sortedBackendNames(cfg.Backends) {
 		if name == "" {
 			continue
 		}
@@ -1946,67 +1467,6 @@ func handleAPIBackends(w http.ResponseWriter, r *http.Request, cfg Config) {
 	writeJSON(w, map[string]any{"backends": items})
 }
 
-func handleAPIBackendDetail(w http.ResponseWriter, r *http.Request, cfg Config) {
-	if !requireAPI(w, r, cfg) {
-		return
-	}
-	name := strings.TrimPrefix(r.URL.Path, "/api/backends/")
-	if name == "" || strings.Contains(name, "/") {
-		http.NotFound(w, r)
-		return
-	}
-	b, ok := cfg.Backends[name]
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	status := "ok"
-	errMsg := ""
-	started := time.Now()
-	if err := probeBackend(b, cfg.DialTimeout); err != nil {
-		status = "error"
-		errMsg = err.Error()
-	}
-	out := map[string]any{"name": b.Name, "uri": b.URI, "read_only": b.ReadOnly, "token": backendTokenMode(cfg, b), "status": status, "probe_ms": time.Since(started).Milliseconds()}
-	if errMsg != "" {
-		out["error"] = errMsg
-	}
-	if cfg.ControlAPIExposeBackends {
-		out["network"] = b.Network
-		out["address"] = b.Address
-	}
-	writeJSON(w, out)
-}
-
-func handleAPIStatus(w http.ResponseWriter, r *http.Request, cfg Config) {
-	if !requireAPI(w, r, cfg) {
-		return
-	}
-	backends := map[string]any{}
-	for _, name := range strings.Split(backendNames(cfg.Backends), ",") {
-		if name == "" {
-			continue
-		}
-		b := cfg.Backends[name]
-		started := time.Now()
-		err := probeBackend(b, cfg.DialTimeout)
-		st := map[string]any{"status": "ok", "probe_ms": time.Since(started).Milliseconds(), "read_only": b.ReadOnly}
-		if err != nil {
-			st["status"] = "error"
-			st["error"] = err.Error()
-		}
-		backends[name] = st
-	}
-	m := cfg.metrics
-	var req, errs, local uint64
-	if m != nil {
-		req = m.RequestsTotal.Load()
-		errs = m.ErrorsTotal.Load()
-		local = m.LocalTotal.Load()
-	}
-	writeJSON(w, map[string]any{"status": "ok", "version": version, "proxy": cfg.ListenAddr, "control": cfg.ControlListenAddr, "system_proxy": cfg.SystemProxyEnabled, "debug_rpc": cfg.DebugRPCEnabled, "access_log": cfg.AccessLogEnabled, "requests_total": req, "errors_total": errs, "local_requests_total": local, "backends": backends})
-}
-
 func handleAPIConfig(w http.ResponseWriter, r *http.Request, cfg Config) {
 	if !requireAPI(w, r, cfg) {
 		return
@@ -2017,14 +1477,16 @@ func handleAPIConfig(w http.ResponseWriter, r *http.Request, cfg Config) {
 		"target_uri":          cfg.TargetURI,
 		"allow_net":           csvList(cfg.AllowNet),
 		"control_api":         map[string]any{"enabled": cfg.ControlAPIEnabled, "allow_net": csvList(cfg.ControlAPIAllowNet), "token_required": cfg.ControlAPITokenRequired, "expose_backend_addresses": cfg.ControlAPIExposeBackends},
-		"timeouts":            map[string]string{"connect": cfg.DialTimeout.String(), "read": cfg.ReadTimeout.String(), "write": cfg.WriteTimeout.String()},
-		"limits":              map[string]int{"max_header_bytes": cfg.MaxHeaderBytes, "max_content_bytes": cfg.MaxContentBytes, "max_concurrent_requests": cfg.MaxConcurrentRequests, "max_concurrent_per_backend": cfg.MaxConcurrentPerBackend},
-		"system_proxy":        map[string]any{"enabled": cfg.SystemProxyEnabled, "disk_paths": csvList(cfg.SystemProxyDiskPaths)},
-		"health":              map[string]bool{"enabled": cfg.HealthcheckEnabled, "token_required": cfg.HealthcheckTokenRequired},
-		"metrics":             map[string]bool{"enabled": cfg.MetricsEnabled, "token_required": cfg.MetricsTokenRequired},
-		"debug_rpc":           map[string]any{"enabled": cfg.DebugRPCEnabled, "path": cfg.RPCLogPath != "", "include_params": cfg.RPCLogIncludeParams, "redact_methods": cfg.RPCLogRedactMethods},
-		"access_log":          map[string]any{"enabled": cfg.AccessLogEnabled, "path": cfg.AccessLogPath != "", "include_health": cfg.AccessLogIncludeHealth, "include_metrics": cfg.AccessLogIncludeMetrics},
-		"rpc_acl":             map[string]any{"allow_methods": cfg.RPCAllowMethods, "deny_methods": cfg.RPCDenyMethods},
+		"timeouts": map[string]string{"connect": cfg.DialTimeout.String(), "read": cfg.ReadTimeout.String(), "write": cfg.WriteTimeout.String(),
+			"response": cfg.ResponseTimeout.String(), "request": cfg.RequestTimeout.String(), "queue": cfg.QueueTimeout.String(), "shutdown": cfg.ShutdownTimeout.String()},
+		"failure_handling": map[string]any{"threshold": cfg.FailureThreshold, "cooldown": cfg.FailureCooldown.String(), "client_abort_detection": cfg.ClientAbortDetection},
+		"limits":           map[string]int{"max_header_bytes": cfg.MaxHeaderBytes, "max_content_bytes": cfg.MaxContentBytes, "max_concurrent_requests": cfg.MaxConcurrentRequests, "max_concurrent_per_backend": cfg.MaxConcurrentPerBackend},
+		"system_proxy":     map[string]any{"enabled": cfg.SystemProxyEnabled, "disk_paths": csvList(cfg.SystemProxyDiskPaths)},
+		"health":           map[string]bool{"enabled": cfg.HealthcheckEnabled, "token_required": cfg.HealthcheckTokenRequired},
+		"metrics":          map[string]bool{"enabled": cfg.MetricsEnabled, "token_required": cfg.MetricsTokenRequired},
+		"debug_rpc":        map[string]any{"enabled": cfg.DebugRPCEnabled, "path": cfg.RPCLogPath != "", "include_params": cfg.RPCLogIncludeParams, "redact_methods": cfg.RPCLogRedactMethods},
+		"access_log":       map[string]any{"enabled": cfg.AccessLogEnabled, "path": cfg.AccessLogPath != "", "include_health": cfg.AccessLogIncludeHealth, "include_metrics": cfg.AccessLogIncludeMetrics},
+		"rpc_acl":          map[string]any{"allow_methods": cfg.RPCAllowMethods, "deny_methods": cfg.RPCDenyMethods},
 	})
 }
 
@@ -2056,82 +1518,6 @@ func handleAPISystemDisk(w http.ResponseWriter, r *http.Request, cfg Config) {
 	writeJSON(w, disk)
 }
 
-func handleAPIProbe(w http.ResponseWriter, r *http.Request, cfg Config) {
-	if !requireAPI(w, r, cfg) {
-		return
-	}
-	out := map[string]any{}
-	for _, name := range strings.Split(backendNames(cfg.Backends), ",") {
-		if name == "" {
-			continue
-		}
-		b := cfg.Backends[name]
-		started := time.Now()
-		err := probeBackend(b, cfg.DialTimeout)
-		row := map[string]any{"status": "ok", "connect_ms": time.Since(started).Milliseconds()}
-		if err != nil {
-			row["status"] = "error"
-			row["error"] = err.Error()
-		}
-		out[name] = row
-	}
-	writeJSON(w, map[string]any{"backends": out})
-}
-
-func handleHealth(w http.ResponseWriter, r *http.Request, cfg Config, ready bool) {
-	if !cfg.HealthcheckEnabled {
-		http.NotFound(w, r)
-		return
-	}
-	if cfg.HealthcheckTokenRequired && !httpTokenOK(r, cfg.Token, true) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, "{\"status\":\"ok\",\"version\":%q,\"backends\":{", version)
-	names := strings.Split(backendNames(cfg.Backends), ",")
-	for i, n := range names {
-		if i > 0 {
-			fmt.Fprint(w, ",")
-		}
-		b := cfg.Backends[n]
-		status := "configured"
-		if ready {
-			if err := probeBackend(b, cfg.DialTimeout); err != nil {
-				status = "error"
-			} else {
-				status = "ok"
-			}
-		}
-		fmt.Fprintf(w, "%q:%q", n, status)
-	}
-	fmt.Fprint(w, "}}\n")
-}
-
-func handleMetrics(w http.ResponseWriter, r *http.Request, cfg Config) {
-	if !cfg.MetricsEnabled {
-		http.NotFound(w, r)
-		return
-	}
-	if cfg.MetricsTokenRequired && !httpTokenOK(r, cfg.Token, true) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	m := cfg.metrics
-	if m == nil {
-		m = &Metrics{}
-	}
-	fmt.Fprintf(w, "rpc_requests_total %d\n", m.RequestsTotal.Load())
-	fmt.Fprintf(w, "rpc_errors_total %d\n", m.ErrorsTotal.Load())
-	fmt.Fprintf(w, "rpc_local_requests_total %d\n", m.LocalTotal.Load())
-	for _, name := range strings.Split(backendNames(cfg.Backends), ",") {
-		fmt.Fprintf(w, "rpc_backend_up{backend=%q} %d\n", name, backendUp(cfg.Backends[name], cfg.DialTimeout))
-		fmt.Fprintf(w, "rpc_backend_requests_total{backend=%q} %d\n", name, loadMetric(&m.BackendRequests, name))
-		fmt.Fprintf(w, "rpc_backend_errors_total{backend=%q} %d\n", name, loadMetric(&m.BackendErrors, name))
-	}
-}
-
 func httpTokenOK(r *http.Request, token string, allowQuery bool) bool {
 	if token == "" {
 		return false
@@ -2144,20 +1530,6 @@ func httpTokenOK(r *http.Request, token string, allowQuery bool) bool {
 		return true
 	}
 	return false
-}
-func probeBackend(b Backend, timeout time.Duration) error {
-	c, err := net.DialTimeout(b.Network, b.Address, timeout)
-	if err != nil {
-		return err
-	}
-	_ = c.Close()
-	return nil
-}
-func backendUp(b Backend, timeout time.Duration) int {
-	if probeBackend(b, timeout) == nil {
-		return 1
-	}
-	return 0
 }
 func metricRequest(cfg Config, backend string) {
 	if cfg.metrics == nil {
@@ -2189,146 +1561,6 @@ func loadMetric(m *sync.Map, key string) uint64 {
 		return v.(*atomic.Uint64).Load()
 	}
 	return 0
-}
-
-func getenv(key, def string) string {
-	val := strings.TrimSpace(os.Getenv(key))
-	if val == "" {
-		return def
-	}
-	return val
-}
-
-func durationEnv(key string, def time.Duration) time.Duration {
-	val := strings.TrimSpace(os.Getenv(key))
-	if val == "" {
-		return def
-	}
-	d, err := time.ParseDuration(val)
-	if err != nil {
-		log.Fatalf("invalid %s=%q: %v", key, val, err)
-	}
-	return d
-}
-
-func intEnv(key string, def int) int {
-	val := strings.TrimSpace(os.Getenv(key))
-	if val == "" {
-		return def
-	}
-	i, err := strconv.Atoi(val)
-	if err != nil {
-		log.Fatalf("invalid %s=%q: %v", key, val, err)
-	}
-	return i
-}
-
-func boolEnv(key string, def bool) bool {
-	val := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
-	if val == "" {
-		return def
-	}
-	switch val {
-	case "1", "true", "yes", "y", "on":
-		return true
-	case "0", "false", "no", "n", "off":
-		return false
-	default:
-		log.Fatalf("invalid %s=%q: expected true/false", key, val)
-	}
-	return def
-}
-
-type xmlRPCMethodCall struct {
-	MethodName string        `xml:"methodName"`
-	Params     []xmlRPCParam `xml:"params>param"`
-}
-
-type xmlRPCParam struct {
-	Value xmlRPCValue `xml:"value"`
-}
-
-type xmlRPCValue struct {
-	String string `xml:"string"`
-	Plain  string `xml:",chardata"`
-}
-
-func handleLocalSystemMethod(w net.Conn, cfg Config, body []byte) (bool, error) {
-	method, params, err := parseXMLRPCMethod(body)
-	if err != nil {
-		return false, nil
-	}
-
-	switch method {
-	case "proxy.system.info":
-		info, err := readSystemInfo(cfg, "/")
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, info)
-		return true, nil
-	case "proxy.system.load":
-		load, err := readLoadavg()
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, load)
-		return true, nil
-	case "proxy.system.cpu":
-		cpu, err := readCPUPercent()
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, cpu)
-		return true, nil
-	case "proxy.system.mem":
-		mem, err := readMeminfo()
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, mem)
-		return true, nil
-	case "proxy.system.disk":
-		path := "/"
-		if len(params) > 0 && strings.TrimSpace(params[0]) != "" {
-			path = strings.TrimSpace(params[0])
-		}
-		disk, err := readDiskUsage(cfg, path)
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, disk)
-		return true, nil
-	case "proxy.system.uptime":
-		uptime, err := readUptime()
-		if err != nil {
-			return true, err
-		}
-		writeXMLRPCStruct(w, uptime)
-		return true, nil
-	default:
-		return false, nil
-	}
-}
-
-func parseXMLRPCMethod(body []byte) (string, []string, error) {
-	var call xmlRPCMethodCall
-	if err := xml.Unmarshal(body, &call); err != nil {
-		return "", nil, err
-	}
-	method := strings.TrimSpace(call.MethodName)
-	if method == "" {
-		return "", nil, errors.New("missing XML-RPC methodName")
-	}
-	params := make([]string, 0, len(call.Params))
-	for _, p := range call.Params {
-		v := strings.TrimSpace(p.Value.String)
-		if v == "" {
-			v = strings.TrimSpace(p.Value.Plain)
-		}
-		params = append(params, v)
-	}
-	return method, params, nil
 }
 
 func readSystemInfo(cfg Config, diskPath string) (map[string]any, error) {
@@ -2374,25 +1606,6 @@ func readLoadavg() (map[string]any, error) {
 	load5, _ := strconv.ParseFloat(fields[1], 64)
 	load15, _ := strconv.ParseFloat(fields[2], 64)
 	return map[string]any{"load1": load1, "load5": load5, "load15": load15}, nil
-}
-
-func readCPUPercent() (map[string]any, error) {
-	a, err := readCPUStat()
-	if err != nil {
-		return nil, err
-	}
-	time.Sleep(100 * time.Millisecond)
-	b, err := readCPUStat()
-	if err != nil {
-		return nil, err
-	}
-	total := float64(b.total - a.total)
-	idle := float64(b.idle - a.idle)
-	percent := 0.0
-	if total > 0 {
-		percent = (total - idle) / total * 100
-	}
-	return map[string]any{"percent": round(percent, 2)}, nil
 }
 
 type cpuStat struct {
@@ -2466,21 +1679,51 @@ func readMeminfo() (map[string]any, error) {
 	}, nil
 }
 
+var statfsSlots = make(chan struct{}, 4)
+
+// statfs gives up after a while: on a dead network mount the system call never returns and
+// would otherwise hold a request slot forever.
+func statfs(path string) (syscall.Statfs_t, error) {
+	select {
+	case statfsSlots <- struct{}{}:
+	default:
+		return syscall.Statfs_t{}, errors.New("disk check is busy, a filesystem may be hung")
+	}
+	type result struct {
+		st  syscall.Statfs_t
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() { <-statfsSlots }()
+		var r result
+		r.err = syscall.Statfs(path, &r.st)
+		done <- r
+	}()
+	select {
+	case r := <-done:
+		return r.st, r.err
+	case <-time.After(3 * time.Second):
+		return syscall.Statfs_t{}, fmt.Errorf("disk check of %s timed out", path)
+	}
+}
+
 func readDiskUsage(cfg Config, path string) (map[string]any, error) {
 	clean, err := cleanAllowedDiskPath(cfg.SystemProxyDiskPaths, path)
 	if err != nil {
 		return nil, err
 	}
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(clean, &st); err != nil {
+	st, err := statfs(clean)
+	if err != nil {
 		return nil, err
 	}
 	total := st.Blocks * uint64(st.Bsize)
 	free := st.Bavail * uint64(st.Bsize)
-	used := total - free
+	// Like df: blocks reserved for root are neither used nor free.
+	used := total - st.Bfree*uint64(st.Bsize)
 	percent := 0.0
-	if total > 0 {
-		percent = float64(used) / float64(total) * 100
+	if used+free > 0 {
+		percent = float64(used) / float64(used+free) * 100
 	}
 	return map[string]any{"path": clean, "total_bytes": total, "free_bytes": free, "used_bytes": used, "used_percent": round(percent, 2)}, nil
 }
@@ -2549,21 +1792,6 @@ func round(v float64, places int) float64 {
 	return math.Round(v*pow) / pow
 }
 
-func writeXMLRPCStruct(w net.Conn, value map[string]any) {
-	body := `<?xml version="1.0"?><methodResponse><params><param><value>` + xmlRPCValueString(value) + `</value></param></params></methodResponse>`
-	writeXMLResponse(w, body)
-}
-
-func writeXMLRPCFault(w net.Conn, code int, msg string) {
-	body := fmt.Sprintf(`<?xml version="1.0"?><methodResponse><fault><value><struct><member><name>faultCode</name><value><int>%d</int></value></member><member><name>faultString</name><value><string>%s</string></value></member></struct></value></fault></methodResponse>`, code, xmlEscape(msg))
-	writeXMLResponse(w, body)
-}
-
-func writeXMLResponse(w net.Conn, body string) {
-	resp := fmt.Sprintf("Status: 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-	_, _ = io.WriteString(w, resp)
-}
-
 func xmlRPCValueString(v any) string {
 	switch x := v.(type) {
 	case map[string]any:
@@ -2571,7 +1799,7 @@ func xmlRPCValueString(v any) string {
 		for k := range x {
 			keys = append(keys, k)
 		}
-		sortStrings(keys)
+		sort.Strings(keys)
 		var b strings.Builder
 		b.WriteString("<struct>")
 		for _, k := range keys {
@@ -2602,16 +1830,4 @@ func xmlEscape(s string) string {
 		return ""
 	}
 	return b.String()
-}
-
-func sortStrings(s []string) {
-	for i := 1; i < len(s); i++ {
-		v := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > v {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = v
-	}
 }
