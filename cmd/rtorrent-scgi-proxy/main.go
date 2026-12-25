@@ -82,6 +82,7 @@ type Config struct {
 	ClientAbortDetection     bool
 	FailureThreshold         int
 	FailureCooldown          time.Duration
+	SuspendAfter             time.Duration
 }
 
 type Backend struct {
@@ -192,7 +193,7 @@ Security and limits:
 
 Slow or hung rTorrent:
   SCGI_RESPONSE_TIMEOUT, REQUEST_TIMEOUT, QUEUE_TIMEOUT, SHUTDOWN_TIMEOUT
-  BACKEND_FAILURE_THRESHOLD, BACKEND_FAILURE_COOLDOWN, CLIENT_ABORT_DETECTION
+  BACKEND_FAILURE_THRESHOLD, BACKEND_SUSPEND_AFTER, BACKEND_FAILURE_COOLDOWN, CLIENT_ABORT_DETECTION
 
 Local system XML-RPC:
   SYSTEM_PROXY_ENABLED, SYSTEM_PROXY_DISK_PATHS
@@ -308,6 +309,7 @@ func loadConfigWithFiles(configPath, envPath string) Config {
 		ShutdownTimeout:      durationValue("SHUTDOWN_TIMEOUT", get("SHUTDOWN_TIMEOUT", "20s"), 20*time.Second),
 		ClientAbortDetection: boolValue("CLIENT_ABORT_DETECTION", get("CLIENT_ABORT_DETECTION", "true"), true),
 		FailureThreshold:     intValue("BACKEND_FAILURE_THRESHOLD", get("BACKEND_FAILURE_THRESHOLD", "5"), 5),
+		SuspendAfter:         durationValue("BACKEND_SUSPEND_AFTER", get("BACKEND_SUSPEND_AFTER", "10s"), 10*time.Second),
 		FailureCooldown:      durationValue("BACKEND_FAILURE_COOLDOWN", get("BACKEND_FAILURE_COOLDOWN", "5s"), 5*time.Second),
 	}
 	cfg.targetExplicit = strings.TrimSpace(os.Getenv("TARGET_ADDRESS")) != "" || strings.TrimSpace(fileVals["TARGET_ADDRESS"]) != ""
@@ -384,8 +386,8 @@ func (c *Config) validate() error {
 			return fmt.Errorf("%s must be greater than 0", name)
 		}
 	}
-	if c.ResponseTimeout < 0 || c.RequestTimeout < 0 || c.QueueTimeout < 0 || c.ShutdownTimeout < 0 || c.FailureThreshold < 0 || c.FailureCooldown < 0 {
-		return errors.New("timeouts and BACKEND_FAILURE_* must not be negative")
+	if c.ResponseTimeout < 0 || c.RequestTimeout < 0 || c.QueueTimeout < 0 || c.ShutdownTimeout < 0 || c.FailureThreshold < 0 || c.FailureCooldown < 0 || c.SuspendAfter < 0 {
+		return errors.New("timeouts, BACKEND_FAILURE_* and BACKEND_SUSPEND_AFTER must not be negative")
 	}
 	if c.FailureThreshold > 0 && c.FailureCooldown == 0 {
 		return errors.New("BACKEND_FAILURE_COOLDOWN must be greater than 0 when BACKEND_FAILURE_THRESHOLD is set")
@@ -1479,7 +1481,7 @@ func handleAPIConfig(w http.ResponseWriter, r *http.Request, cfg Config) {
 		"control_api":         map[string]any{"enabled": cfg.ControlAPIEnabled, "allow_net": csvList(cfg.ControlAPIAllowNet), "token_required": cfg.ControlAPITokenRequired, "expose_backend_addresses": cfg.ControlAPIExposeBackends},
 		"timeouts": map[string]string{"connect": cfg.DialTimeout.String(), "read": cfg.ReadTimeout.String(), "write": cfg.WriteTimeout.String(),
 			"response": cfg.ResponseTimeout.String(), "request": cfg.RequestTimeout.String(), "queue": cfg.QueueTimeout.String(), "shutdown": cfg.ShutdownTimeout.String()},
-		"failure_handling": map[string]any{"threshold": cfg.FailureThreshold, "cooldown": cfg.FailureCooldown.String(), "client_abort_detection": cfg.ClientAbortDetection},
+		"failure_handling": map[string]any{"threshold": cfg.FailureThreshold, "suspend_after": cfg.SuspendAfter.String(), "cooldown": cfg.FailureCooldown.String(), "client_abort_detection": cfg.ClientAbortDetection},
 		"limits":           map[string]int{"max_header_bytes": cfg.MaxHeaderBytes, "max_content_bytes": cfg.MaxContentBytes, "max_concurrent_requests": cfg.MaxConcurrentRequests, "max_concurrent_per_backend": cfg.MaxConcurrentPerBackend},
 		"system_proxy":     map[string]any{"enabled": cfg.SystemProxyEnabled, "disk_paths": csvList(cfg.SystemProxyDiskPaths)},
 		"health":           map[string]bool{"enabled": cfg.HealthcheckEnabled, "token_required": cfg.HealthcheckTokenRequired},

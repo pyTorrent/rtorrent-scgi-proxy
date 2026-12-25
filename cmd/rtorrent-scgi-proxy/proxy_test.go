@@ -96,7 +96,7 @@ func testConfig(network, addr string) Config {
 		Token: "secret", TargetNetwork: network, TargetAddress: addr, TargetURI: "/RPC2", AllowNet: "127.0.0.1",
 		ReadTimeout: time.Second, WriteTimeout: time.Second, DialTimeout: time.Second, ResponseTimeout: time.Second,
 		RequestTimeout: 10 * time.Second, QueueTimeout: 100 * time.Millisecond, ShutdownTimeout: time.Second,
-		ClientAbortDetection: true, FailureThreshold: 3, FailureCooldown: 200 * time.Millisecond,
+		ClientAbortDetection: true, FailureThreshold: 3, FailureCooldown: 200 * time.Millisecond, SuspendAfter: 100 * time.Millisecond,
 		MaxHeaderBytes: 4096, MaxContentBytes: 1 << 20, MaxConcurrentRequests: 32, MaxConcurrentPerBackend: 4,
 	}
 }
@@ -155,33 +155,72 @@ func eventually(t testing.TB, what string, ok func() bool) {
 	t.Fatal("timed out waiting: " + what)
 }
 
-func TestHungBackendTimesOutThenFailsFastAndRecovers(t *testing.T) {
-	var hung atomic.Bool
-	hung.Store(true)
+func TestHungBackendIsSuspendedAndRecoversAtOnce(t *testing.T) {
+	release := make(chan struct{})
 	addr, calls := fakeRtorrent(t, "tcp", func(c net.Conn, h map[string]string, b string) {
-		if hung.Load() {
+		<-release
+		okReply(c, h, b)
+	})
+	cfg := testConfig("tcp", addr)
+	cfg.ResponseTimeout = 50 * time.Millisecond
+	s, proxy := startProxy(t, cfg)
+	st := s.backends["default"]
+	st.checkTimeout = 10 * time.Second
+	for i := 0; i < 3; i++ {
+		wantFault(t, call(t, proxy, "/proxy/secret", rpc("x")), "504", "timed out")
+	}
+	eventually(t, "suspension", st.suspended)
+	before, started := calls.Load(), time.Now()
+	wantFault(t, call(t, proxy, "/proxy/secret", rpc("x")), "503", "temporarily unavailable")
+	if time.Since(started) > 40*time.Millisecond || calls.Load() != before {
+		t.Fatalf("suspended backend was contacted: calls=%d after %s", calls.Load(), time.Since(started))
+	}
+	close(release)
+	eventually(t, "recovery", func() bool { return !st.suspended() })
+	if resp := call(t, proxy, "/proxy/secret", rpc("x")); !strings.HasSuffix(resp, "ok") {
+		t.Fatalf("no recovery: %q", resp)
+	}
+}
+
+// Heavy calls that always outlast the client must not block the light ones.
+func TestSlowButAliveBackendIsNotSuspended(t *testing.T) {
+	addr, _ := fakeRtorrent(t, "tcp", func(c net.Conn, h map[string]string, b string) {
+		if strings.Contains(b, "heavy") {
+			hang(c, h, b)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+		okReply(c, h, b)
+	})
+	cfg := testConfig("tcp", addr)
+	cfg.ResponseTimeout = 60 * time.Millisecond
+	_, proxy := startProxy(t, cfg)
+	for i := 0; i < 12; i++ {
+		wantFault(t, call(t, proxy, "/proxy/secret", rpc("heavy")), "504", "timed out")
+	}
+	if resp := call(t, proxy, "/proxy/secret", rpc("x")); !strings.HasSuffix(resp, "ok") {
+		t.Fatalf("got %q", resp)
+	}
+}
+
+func TestBusyBackendStaysReady(t *testing.T) {
+	var slow atomic.Bool
+	addr, _ := fakeRtorrent(t, "tcp", func(c net.Conn, h map[string]string, b string) {
+		if slow.Load() {
 			hang(c, h, b)
 			return
 		}
 		okReply(c, h, b)
 	})
-	cfg := testConfig("tcp", addr)
-	cfg.ResponseTimeout = 50 * time.Millisecond
-	_, proxy := startProxy(t, cfg)
-	for i := 0; i < 3; i++ {
-		wantFault(t, call(t, proxy, "/proxy/secret", rpc("x")), "504", "timed out")
-	}
-	started := time.Now()
-	wantFault(t, call(t, proxy, "/proxy/secret", rpc("x")), "503", "temporarily unavailable")
-	if time.Since(started) > 40*time.Millisecond || calls.Load() != 3 {
-		t.Fatalf("suspended backend was contacted: calls=%d after %s", calls.Load(), time.Since(started))
-	}
-	hung.Store(false)
-	time.Sleep(cfg.FailureCooldown)
-	for i := 0; i < 2; i++ {
-		if resp := call(t, proxy, "/proxy/secret", rpc("x")); !strings.HasSuffix(resp, "ok") {
-			t.Fatalf("no recovery: %q", resp)
-		}
+	s, proxy := startProxy(t, testConfig("tcp", addr))
+	call(t, proxy, "/proxy/secret", rpc("x"))
+	slow.Store(true)
+	st := s.backends["default"]
+	st.mu.Lock()
+	st.lastReply = time.Now().Add(-2 * probeCacheTTL)
+	st.mu.Unlock()
+	if res := st.probe(context.Background(), 50*time.Millisecond); res.err != nil || !res.busy {
+		t.Fatalf("%+v", res)
 	}
 }
 

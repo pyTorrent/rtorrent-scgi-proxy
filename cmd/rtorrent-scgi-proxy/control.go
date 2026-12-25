@@ -221,7 +221,7 @@ func (s *Server) logStartupDiagnostics(ctx context.Context) {
 		cfg.MaxHeaderBytes, cfg.MaxContentBytes, cfg.MaxConcurrentRequests, cfg.MaxConcurrentPerBackend)
 	log.Printf("startup timeouts scgi_connect=%s scgi_read=%s scgi_write=%s scgi_response=%s request=%s queue=%s shutdown=%s",
 		cfg.DialTimeout, cfg.ReadTimeout, cfg.WriteTimeout, cfg.ResponseTimeout, cfg.RequestTimeout, cfg.QueueTimeout, cfg.ShutdownTimeout)
-	log.Printf("startup failure_handling threshold=%d cooldown=%s client_abort_detection=%t", cfg.FailureThreshold, cfg.FailureCooldown, cfg.ClientAbortDetection)
+	log.Printf("startup failure_handling threshold=%d suspend_after=%s cooldown=%s client_abort_detection=%t", cfg.FailureThreshold, cfg.SuspendAfter, cfg.FailureCooldown, cfg.ClientAbortDetection)
 	log.Printf("startup system_proxy enabled=%t disk_paths=%q", cfg.SystemProxyEnabled, cfg.SystemProxyDiskPaths)
 	log.Printf("startup debug_rpc enabled=%t path=%q include_params=%t redact_methods=%s",
 		cfg.DebugRPCEnabled, emptyDash(cfg.RPCLogPath), cfg.RPCLogIncludeParams, patternSummary(cfg.RPCLogRedactMethods))

@@ -170,12 +170,15 @@ Old aliases still work: `DIAL_TIMEOUT`, `READ_TIMEOUT`, `WRITE_TIMEOUT`.
 | `RESPONSE_TIMEOUT` (`SCGI_RESPONSE_TIMEOUT`) | write timeout | Wait for the first byte of the answer. Raise it for long `execute.*` commands |
 | `REQUEST_TIMEOUT` | `5m` | Limit for one whole request, `0` turns it off |
 | `QUEUE_TIMEOUT` | `2s` | Wait for a free backend slot before `503`, `0` refuses at once |
-| `BACKEND_FAILURE_THRESHOLD` | `5` | Failures in a row that suspend the backend, `0` turns this off |
-| `BACKEND_FAILURE_COOLDOWN` | `5s` | How long a suspended backend gets no requests; then one trial request decides |
+| `BACKEND_FAILURE_THRESHOLD` | `5` | Failures in a row that start a health check of the backend, `0` turns this off |
+| `BACKEND_SUSPEND_AFTER` | `10s` | Suspend the backend when that check stays unanswered this long |
+| `BACKEND_FAILURE_COOLDOWN` | `5s` | Pause between health checks after one fails |
 | `CLIENT_ABORT_DETECTION` | `true` | Drop the rTorrent connection when the client disconnects. Set `false` only for clients that close their sending side and still wait for the answer |
 | `SHUTDOWN_TIMEOUT` | `20s` | Time for active requests to finish on stop. Keep it below systemd `TimeoutStopSec` |
 
-A hung rTorrent still accepts connections, because the kernel does it. Without suspension every retry would wait in its queue and run after it wakes up. A failure is a refused or reset connection, a timeout, an empty answer, or a client that left after waiting at least 3 seconds. Any answer resets the count. `proxy.system.*` methods work while the backend is down.
+A hung rTorrent still accepts connections, because the kernel does it. Without suspension every retry would wait in its queue and run after it wakes up. A failure is a timeout, a reset connection, an empty answer, or a client that left after waiting at least 3 seconds. Any answer resets the count and ends the suspension at once.
+
+A slow rTorrent with many torrents is not suspended: the health check is a light `system.client_version` call, answered as soon as the current command ends. During a long start the backend is suspended and works again the moment it answers. `/ready` and `rpc_backend_up` treat a backend that answered within the last minute as up. `proxy.system.*` methods work while the backend is down.
 
 ### Errors
 
@@ -428,7 +431,7 @@ Disable it with `startup_diagnostics: false` or `STARTUP_DIAGNOSTICS=false`.
 ```sh
 go test ./...
 ./scripts/build.sh
-VERSION=1.4.0 ./scripts/build-dist.sh
+VERSION=1.4.1 ./scripts/build-dist.sh
 ```
 
 `build-dist.sh` writes versioned binaries to `dist/` and updates the `rtorrent-scgi-proxy-linux-amd64` symlink.

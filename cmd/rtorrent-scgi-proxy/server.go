@@ -59,7 +59,7 @@ func newServer(ctx context.Context, cfg Config, allow AllowRules) (*Server, erro
 	}
 	s := &Server{cfg: cfg, allow: allow, backends: map[string]*backendState{}, metrics: cfg.metrics, ctx: ctx}
 	for name, b := range cfg.Backends {
-		s.backends[name] = newBackendState(cfg, b)
+		s.backends[name] = newBackendState(ctx, cfg, b)
 	}
 	return s, nil
 }
@@ -403,13 +403,12 @@ func (s *Server) forward(client net.Conn, br *bufio.Reader, st *backendState, he
 		defer timer.Stop()
 	}
 
-	trial, retryIn, ok := st.admit()
-	if !ok {
+	if !st.admit() {
 		addMetric(&s.metrics.FastFailures, st.Name)
-		return fail(503, "Service Unavailable", st.unavailableMessage(retryIn), errors.New("backend suspended after repeated failures"))
+		return fail(503, "Service Unavailable", fmt.Sprintf("rTorrent backend %s is not responding, temporarily unavailable", st.Name), errors.New("backend suspended after repeated failures"))
 	}
 	verdict := outcomeNeutral
-	defer func() { st.report(trial, verdict) }()
+	defer func() { st.report(verdict) }()
 
 	answered := make(chan struct{})
 	go s.watchClient(client, br, answered, cancel)
@@ -440,7 +439,9 @@ func (s *Server) forward(client net.Conn, br *bufio.Reader, st *backendState, he
 			addMetric(&s.metrics.Timeouts, st.Name)
 			return fail(504, "Gateway Timeout", fmt.Sprintf("rTorrent backend %s timed out", st.Name), cause)
 		}
-		verdict = outcomeFailure
+		if !isUnreachable(err) {
+			verdict = outcomeFailure
+		}
 		if isTimeout(err) {
 			addMetric(&s.metrics.Timeouts, st.Name)
 			return fail(504, "Gateway Timeout", fmt.Sprintf("rTorrent backend %s timed out", st.Name), err)

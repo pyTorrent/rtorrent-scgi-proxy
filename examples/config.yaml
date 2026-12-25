@@ -18,6 +18,7 @@ request_timeout: "5m"
 queue_timeout: "2s"
 shutdown_timeout: "20s"
 backend_failure_threshold: 5
+backend_suspend_after: "10s"
 backend_failure_cooldown: "5s"
 client_abort_detection: true
 
